@@ -9,10 +9,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, HomeAssistantError, SupportsResponse
 from homeassistant.helpers import (
-    area_registry as ar,
     config_validation as cv,
-    device_registry as dr,
-    entity_registry as er,
     intent,
 )
 from homeassistant.helpers.event import (
@@ -74,52 +71,9 @@ def _timer_response(active_timers: dict[str, dict]) -> dict:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Wird aufgerufen, wenn Magic Timer über die UI eingerichtet wurde."""
 
-    room_device_assignments = entry.data.get("assignments")
-
     store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
 
-    # ==========================================
-    # DEV-MODE: AUTOMATISCHE HARDWARE-DUMMIES
-    # ==========================================
-    _LOGGER.info("[Magic Timer] Erstelle virtuelle Test-Umgebung...")
-
-    # 1. Registries holen
-    area_registry = ar.async_get(hass)
-    # device_registry = dr.async_get(hass)
-    entity_registry = er.async_get(hass)
-
-    assignments = entry.options.get("room_assist_assignments")
-
-    # 2. Räume (Areas) anlegen, falls sie fehlen
-    kueche = area_registry.async_get_or_create("Küche")
-    wohnzimmer = area_registry.async_get_or_create("Wohnzimmer")
-
-    # 3. Virtuelle Entities direkt in die Registry mogeln
-    # Dummy Küche
-    entity_registry.async_get_or_create(
-        domain="media_player",
-        platform="magic_timer",
-        unique_id="dummy_speaker_kueche",
-        suggested_object_id="kuechen_sprecher",
-    )
-    # Die erstellte Entity dem Raum zuordnen
-    entity_registry.async_update_entity(
-        "media_player.kuechen_sprecher", area_id=kueche.id
-    )
-
-    # Dummy Wohnzimmer
-    entity_registry.async_get_or_create(
-        domain="media_player",
-        platform="magic_timer",
-        unique_id="dummy_speaker_wohnzimmer",
-        suggested_object_id="wohnzimmer_echo",
-    )
-    entity_registry.async_update_entity(
-        "media_player.wohnzimmer_echo", area_id=wohnzimmer.id
-    )
-
-    _LOGGER.info("[Magic Timer] Test-Räume und Dummy-Player wurden im RAM erstellt!")
-    # ==========================================
+    assignments = (entry.options or {}).get("room_assist_assignments") or {}
 
     stored_timers = await store.async_load() or []
 
@@ -149,16 +103,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         for timer in timers:
             end_dt = dt_util.parse_datetime(timer["end_time"])
-            _LOGGER.info(
+            _LOGGER.debug(
                 "End_dt: %s, Timer: %s, Current_Time: %s", end_dt, timer, current_time
             )
-            _LOGGER.info(assignments)
             if end_dt and end_dt <= current_time:
+                speaker = assignments.get(f"assignment_{timer['area']}")
                 _LOGGER.info(
-                    "[Magic Timer] ABLAUF! '%s' im Raum %s Benutztes Gerät:  %s",
+                    "[Magic Timer] ABLAUF! '%s' im Raum %s, Satellite: %s",
                     timer["message"],
                     timer["area"],
-                    {assignments[f"assignment_{timer['area']}"]},
+                    speaker,
                 )
                 # Event abfeuern, damit Automationen / TTS darauf reagieren können
                 hass.bus.async_fire(
@@ -166,16 +120,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     {"message": timer["message"]},
                 )
 
-                llm_text = f"Nachricht: Ich sollte ich an folgendes erinnern: {timer['message']}"
-                await hass.services.async_call(
-                    "assist_satellite",
-                    "start_conversation",
-                    {
-                        "entity_id": assignments[f"assignment_{timer['area']}"],
-                        "start_message": llm_text,
-                        "preannounce": True,
-                    },
-                )
+                if speaker:
+                    llm_text = f"Nachricht: Ich sollte ich an folgendes erinnern: {timer['message']}"
+                    await hass.services.async_call(
+                        "assist_satellite",
+                        "start_conversation",
+                        {
+                            "entity_id": speaker,
+                            "start_message": llm_text,
+                            "preannounce": True,
+                        },
+                    )
+                else:
+                    _LOGGER.warning(
+                        "[Magic Timer] Kein Satellite für Raum '%s' zugeordnet; Timer '%s' ohne Sprachausgabe beendet.",
+                        timer["area"],
+                        timer["message"],
+                    )
                 # Aus dem RAM löschen
                 timer_id = timer["id"]
                 if timer_id in hass.data[DOMAIN]["active_timers"]:

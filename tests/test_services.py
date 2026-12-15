@@ -120,7 +120,13 @@ def install_test_shims():
     helpers.intent = intent
     sys.modules[intent.__name__] = intent
     event = types.ModuleType("homeassistant.helpers.event")
-    event.async_track_point_in_time = lambda hass, callback, when: (lambda: None)
+    event.scheduled_callbacks = []
+
+    def async_track_point_in_time(hass, callback, when):
+        event.scheduled_callbacks.append((callback, when))
+        return lambda: None
+
+    event.async_track_point_in_time = async_track_point_in_time
     sys.modules[event.__name__] = event
 
     storage = types.ModuleType("homeassistant.helpers.storage")
@@ -150,19 +156,6 @@ sys.path.insert(0, str(MODULE_PATH.parent))
 integration = importlib.import_module("magic_timer")
 
 
-class FakeAreaRegistry:
-    def async_get_or_create(self, name):
-        return SimpleNamespace(id=name)
-
-
-class FakeEntityRegistry:
-    def async_get_or_create(self, **kwargs):
-        return None
-
-    def async_update_entity(self, *args, **kwargs):
-        return None
-
-
 class FakeServices:
     def __init__(self):
         self.handlers = {}
@@ -187,13 +180,14 @@ class MagicTimerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.hass = SimpleNamespace(
             data={},
             services=FakeServices(),
-            area_registry=FakeAreaRegistry(),
-            entity_registry=FakeEntityRegistry(),
             _stored=[],
             bus=SimpleNamespace(async_fire=lambda *args, **kwargs: None),
         )
-        entry = SimpleNamespace(data={}, options={})
-        self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+        self.started_conversations = []
+        self.hass.services.async_register(
+            "assist_satellite", "start_conversation", self._record_conversation
+        )
+        self.assertTrue(await integration.async_setup_entry(self.hass, SimpleNamespace(data={}, options={})))
 
     async def test_list_response_is_available_with_return_response(self):
         timer = {
@@ -280,6 +274,70 @@ class MagicTimerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services = FakeServices()
         await integration.async_setup_entry(self.hass, SimpleNamespace(data={}, options={}))
         self.assertIn(migrated_id, self.hass.data["magic_timer"]["active_timers"])
+
+    async def _record_conversation(self, call):
+        self.started_conversations.append(call.data)
+
+    async def _run_expired_timer(self, timer, options):
+        """Load an expired timer via the real startup recovery path, then fire its scheduled callback."""
+        event = sys.modules["homeassistant.helpers.event"]
+        event.scheduled_callbacks.clear()
+        entry = SimpleNamespace(data={}, options=options)
+        await integration.async_unload_entry(self.hass, entry)
+        self.hass._stored = [dict(timer)]
+        self.hass.services = FakeServices()
+        self.hass.services.async_register(
+            "assist_satellite", "start_conversation", self._record_conversation
+        )
+        self.started_conversations.clear()
+        await integration.async_setup_entry(self.hass, entry)
+        self.assertTrue(event.scheduled_callbacks, "recovery must schedule the expired timer")
+        callback, _when = event.scheduled_callbacks[-1]
+        await callback(None)
+        return self.hass.data["magic_timer"]["active_timers"]
+
+    def _expired_timer(self, area, timer_id="expired-id"):
+        return {
+            "id": timer_id,
+            "start_time": "2000-01-01T00:00:00+00:00",
+            "end_time": "2000-01-01T00:01:00+00:00",
+            "message": "Pasta",
+            "area": area,
+        }
+
+    async def test_timer_finished_with_none_options_does_not_crash(self):
+        active = await self._run_expired_timer(self._expired_timer("Kitchen"), None)
+        self.assertNotIn("expired-id", active)
+        self.assertEqual(self.started_conversations, [])
+
+    async def test_timer_finished_with_none_assignments_does_not_crash(self):
+        active = await self._run_expired_timer(
+            self._expired_timer("Kitchen"), {"room_assist_assignments": None}
+        )
+        self.assertNotIn("expired-id", active)
+        self.assertEqual(self.started_conversations, [])
+
+    async def test_timer_finished_starts_conversation_on_assigned_satellite(self):
+        active = await self._run_expired_timer(
+            self._expired_timer("Kitchen"),
+            {"room_assist_assignments": {"assignment_Kitchen": "assist_satellite.kitchen"}},
+        )
+        self.assertNotIn("expired-id", active)
+        self.assertEqual(len(self.started_conversations), 1)
+        self.assertEqual(self.started_conversations[0]["entity_id"], "assist_satellite.kitchen")
+
+    async def test_timer_finished_for_area_without_assignment_is_removed(self):
+        active = await self._run_expired_timer(
+            self._expired_timer("Bedroom"),
+            {"room_assist_assignments": {"assignment_Kitchen": "assist_satellite.kitchen"}},
+        )
+        self.assertNotIn("expired-id", active)
+        self.assertEqual(self.started_conversations, [])
+
+    async def test_no_dummy_areas_or_entities_are_created(self):
+        # Dev-mode dummies were removed: setup must not touch area/entity registries.
+        self.assertFalse(hasattr(self.hass, "area_registry"))
+        self.assertFalse(hasattr(self.hass, "entity_registry"))
 
 
 if __name__ == "__main__":
