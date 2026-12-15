@@ -1,0 +1,16 @@
+# Home Assistant runtime and local configuration (never commit these)
+.storage/
+secrets.yaml
+*.db
+*.db-shm
+*.db-wal
+*.db-*
+
+# Local Python/test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
