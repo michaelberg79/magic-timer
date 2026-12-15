@@ -4,6 +4,16 @@ Home Assistant custom integration source. Install the `custom_components/magic_t
 
 Timer data is stored through Home Assistant's storage helper. This repository contains manually copied source; it has not been installed or run in Home Assistant.
 
+## Installation via HACS
+
+1. In Home Assistant open **HACS → Integrations → ⋮ (top right) → Custom repositories**.
+2. Enter the repository URL `https://github.com/michaelberg79/magic-timer`, choose category **Integration**, and click **Add**.
+3. Search for **MagicTimer** in HACS, open it, and click **Download**.
+4. Restart Home Assistant.
+5. Go to **Settings → Devices & services → Add integration**, search for **Magic Timer**, and add it.
+
+Manual installation is also possible: copy `custom_components/magic_timer/` into `config/custom_components/` and restart Home Assistant.
+
 ## Services
 
 - `magic_timer.add_timer`: create a timer with `duration` (`HH:MM:SS`, `MM:SS`, or minutes as a string of digits), `message`, and optional `area`.
