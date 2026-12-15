@@ -20,3 +20,18 @@ add_timer:
       required: false
       selector:
         area:
+
+list_timers:
+  name: "Magic Timer auflisten"
+  description: "Liefert alle aktiven Timer als Serviceantwort (id, Nachricht, Raum, Start- und Ablaufzeit)."
+
+delete_timer:
+  name: "Magic Timer löschen"
+  description: "Löscht genau einen aktiven Timer anhand seiner stabilen ID. Die ID erhältst du über list_timers."
+  fields:
+    timer_id:
+      name: "Timer-ID"
+      description: "Stabile ID des zu löschenden Timers aus der Antwort von list_timers."
+      required: true
+      selector:
+        text:

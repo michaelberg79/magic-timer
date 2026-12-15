@@ -1,9 +1,13 @@
-import homeassistant.util.dt as dt_util  # Für zeitzonenkorrekte Timestamps
 import logging
+from datetime import timedelta
+from uuid import uuid4
+
+import homeassistant.util.dt as dt_util  # Für zeitzonenkorrekte Timestamps
+
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, HomeAssistantError, SupportsResponse
 from homeassistant.helpers import (
     area_registry as ar,
     config_validation as cv,
@@ -15,7 +19,6 @@ from homeassistant.helpers.event import (
     async_track_point_in_time,
 )  # KORREKTUR: Der effiziente Wecker
 from homeassistant.helpers.storage import Store
-from datetime import datetime, timedelta
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,6 +36,39 @@ SERVICE_ADD_TIMER_SCHEMA = vol.Schema(
         vol.Optional("area"): cv.string,
     }
 )
+
+
+def _validate_timer_id(value: str) -> str:
+    """Require a non-empty stable timer identifier."""
+    if not value.strip():
+        raise vol.Invalid("timer_id must not be empty")
+    return value
+
+
+SERVICE_DELETE_TIMER_SCHEMA = vol.Schema(
+    {vol.Required("timer_id"): vol.All(cv.string, _validate_timer_id)}
+)
+
+
+def _timer_response(active_timers: dict[str, dict]) -> dict:
+    """Return only timer fields that are persisted by this integration."""
+    timers = [
+        {
+            "id": timer["id"],
+            "message": timer["message"],
+            "area": timer["area"],
+            "start_time": timer["start_time"],
+            "end_time": timer["end_time"],
+        }
+        for timer in active_timers.values()
+    ]
+    timers.sort(key=lambda timer: (timer["end_time"], timer["id"]))
+    count = len(timers)
+    return {
+        "message": f"{count} active timer{'s' if count != 1 else ''}.",
+        "count": count,
+        "timers": timers,
+    }
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -87,7 +123,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     stored_timers = await store.async_load() or []
 
-    hass.data[DOMAIN] = {"active_timers": {}, "store": store}
+    hass.data[DOMAIN] = {"active_timers": {}, "scheduled_timers": {}, "store": store}
 
     # Hilfsfunktion: Wandelt Strings ("00:05:00" oder "5") in Sekunden um
     def parse_duration(duration_str: str) -> int:
@@ -141,9 +177,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     },
                 )
                 # Aus dem RAM löschen
-                timer_id = f"{timer['end_time']}_{timer['message']}"
+                timer_id = timer["id"]
                 if timer_id in hass.data[DOMAIN]["active_timers"]:
                     del hass.data[DOMAIN]["active_timers"][timer_id]
+                hass.data[DOMAIN]["scheduled_timers"].pop(timer_id, None)
 
         # persistenten Speicher aktualisieren
         await store.async_save(list(hass.data[DOMAIN]["active_timers"].values()))
@@ -157,13 +194,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 end_dt = dt_util.utcnow() + timedelta(seconds=1)
 
             # Hier sagen wir HA, wann er uns wecken soll
-            async_track_point_in_time(hass, async_timer_finished, end_dt)
+            timer_id = timer_data["id"]
+            old_cancel = hass.data[DOMAIN]["scheduled_timers"].pop(timer_id, None)
+            if old_cancel:
+                old_cancel()
+            hass.data[DOMAIN]["scheduled_timers"][timer_id] = (
+                async_track_point_in_time(hass, async_timer_finished, end_dt)
+            )
 
     # RECOVERY BEIM START: Alle geladenen Timer wieder aktivieren
+    migrated_timers = False
     for timer in stored_timers:
-        timer_id = f"{timer['end_time']}_{timer['message']}"
+        # Older stored timers do not have an id; give them one and persist below.
+        if (
+            "id" not in timer
+            or not isinstance(timer["id"], str)
+            or not timer["id"].strip()
+        ):
+            timer["id"] = str(uuid4())
+            migrated_timers = True
+        timer_id = timer["id"]
         hass.data[DOMAIN]["active_timers"][timer_id] = timer
         schedule_timer(timer)
+    if migrated_timers:
+        await store.async_save(stored_timers)
 
     # Der Service-Handler für neue Timer
     async def handle_add_timer(call):
@@ -176,13 +230,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         end_time = start_time + timedelta(seconds=seconds)
 
         new_timer = {
+            "id": str(uuid4()),
             "start_time": start_time.isoformat(),
             "end_time": end_time.isoformat(),
             "message": message,
             "area": area,
         }
 
-        timer_id = f"{new_timer['end_time']}_{message}"
+        timer_id = new_timer["id"]
         hass.data[DOMAIN]["active_timers"][timer_id] = new_timer
 
         # Auf Festplatte sichern
@@ -198,6 +253,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.services.async_register(
         DOMAIN, "add_timer", handle_add_timer, schema=SERVICE_ADD_TIMER_SCHEMA
+    )
+
+    async def handle_list_timers(call):
+        """Return active timers as an HA service response."""
+        return _timer_response(hass.data[DOMAIN]["active_timers"])
+
+    async def handle_delete_timer(call):
+        """Delete exactly one timer by its stable id."""
+        timer_id = call.data["timer_id"]
+        active_timers = hass.data[DOMAIN]["active_timers"]
+        if timer_id not in active_timers:
+            raise HomeAssistantError(
+                f"No active Magic Timer found with id '{timer_id}'."
+            )
+
+        del active_timers[timer_id]
+        cancel = hass.data[DOMAIN]["scheduled_timers"].pop(timer_id, None)
+        if cancel:
+            cancel()
+        await store.async_save(list(active_timers.values()))
+        return {"message": f"Timer '{timer_id}' deleted.", "timer_id": timer_id}
+
+    hass.services.async_register(
+        DOMAIN,
+        "list_timers",
+        handle_list_timers,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "delete_timer",
+        handle_delete_timer,
+        schema=SERVICE_DELETE_TIMER_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
     )
 
     # Intent-Handler für das LLM
@@ -248,4 +337,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Wird aufgerufen, wenn die Integration gelöscht wird."""
     hass.services.async_remove(DOMAIN, "add_timer")
+    hass.services.async_remove(DOMAIN, "list_timers")
+    hass.services.async_remove(DOMAIN, "delete_timer")
+    for cancel in hass.data.get(DOMAIN, {}).get("scheduled_timers", {}).values():
+        cancel()
+    hass.data.get(DOMAIN, {}).get("scheduled_timers", {}).clear()
     return True
